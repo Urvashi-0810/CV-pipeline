@@ -2,7 +2,7 @@ from __future__ import annotations
 import re
 from pypdf.errors import DependencyError
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from imap_tools import AND, MailBox
 from imap_tools import U as UidRange
@@ -52,6 +52,17 @@ class FetchResult:
     duplicates_skipped: int = 0
     last_uid: int = 0
     saved_files: list[str] = field(default_factory=list)
+    mails_to_scan: int = 0
+    # Fetch extracts each batch as it goes; these add up those extractions.
+    cvs_extracted: int = 0
+    cvs_failed: int = 0
+    cvs_skipped_protected: int = 0
+    cvs_skipped_already_done: int = 0
+    extraction_errors: dict[str, str] = field(default_factory=dict)
+    # Set when a batch failed and the fetch stopped there. The next fetch carries on from that point.
+    stopped_early: Optional[str] = None
+    # Stopped by Cancel. Progress is saved up to the last full batch; the next fetch carries on.
+    cancelled: bool = False
 
     def as_dict(self) -> dict:
         return self.__dict__.copy()
@@ -637,6 +648,32 @@ def _convert_with_word(source_path: Path, output_pdf: Path) -> Path:
         except Exception:
             pass
 
+@dataclass
+class MailSource:
+    """Which mailbox and folder a fetch reads, and which mail.
+
+    since and until (YYYY-MM-DD, both inclusive) make it a date-range run: it reads mail in that
+    period and doesn't move the "last fetch" marker. Without them it reads mail new since the last fetch.
+    """
+    host: str
+    port: int
+    user: str
+    password: str
+    folder: str = "INBOX"
+    since: str = ""
+    until: str = ""
+
+    @property
+    def date_range(self) -> bool:
+        return bool(self.since and self.until)
+
+    @classmethod
+    def from_settings(cls) -> "MailSource":
+        """The single mailbox in .env, as the command line uses it."""
+        return cls(settings.imap_host, settings.imap_port, settings.imap_user, settings.imap_password,
+                   settings.imap_folder, settings.fetch_since_date, settings.fetch_until_date)
+
+
 class AttachmentInfo(BaseModel):
     is_cv: bool = Field(
         description="True ONLY if this document is a CV / resume / biodata of a job "
@@ -724,17 +761,14 @@ def _group_by_cv(items: list[tuple]) -> list[list[tuple]]:
     return [sorted(groups[pos], key=lambda it: order[id(it)]) for pos in cv_positions]
 
 class MailFetcher:
-    def __init__(self):
+    def __init__(self, source: Optional[MailSource] = None):
         settings.ensure_dirs()
+        self.source = source or MailSource.from_settings()
         self.state = JsonState(settings.state_folder/ "mail_state.json")
         self.manifest = JsonState(settings.state_folder/ "attachments_manifest.json")
-        
-        # Unique key for mailbox + folder
-        self.key = (
-            f"{settings.imap_user}|"
-            f"{settings.imap_host}|"
-            f"{settings.imap_folder}"
-        )
+
+        # Unique key for mailbox + folder: each has its own "last fetch" marker.
+        self.key = mailbox_state_key(self.source.user, self.source.host, self.source.folder)
 
     # ========================================================
     # IMAP connection
@@ -746,18 +780,18 @@ class MailFetcher:
         """
         log.info(
         "Connecting to %s as %s (folder: %s)",
-        settings.imap_host,
-        settings.imap_user,
-        settings.imap_folder,
+        self.source.host,
+        self.source.user,
+        self.source.folder,
         )
 
-        mb = MailBox(settings.imap_host,port=settings.imap_port,)
-        mb.login(settings.imap_user, settings.imap_password, initial_folder=settings.imap_folder,)
+        mb = MailBox(self.source.host,port=self.source.port,)
+        mb.login(self.source.user, self.source.password, initial_folder=self.source.folder,)
         log.info("IMAP state after login: %s",getattr(mb.client,"state","UNKNOWN",),)  
 
         # Explicitly select the mailbox
-        mb.folder.set(settings.imap_folder)
-        log.info("IMAP connection established and folder selected: %s",settings.imap_folder,)
+        mb.folder.set(self.source.folder)
+        log.info("IMAP connection established and folder selected: %s",self.source.folder,)
         return mb
 
     # ========================================================
@@ -777,9 +811,10 @@ class MailFetcher:
     # Public method
     # ========================================================
 
-    def run(self,reset: bool = False,) -> FetchResult:
-        if not settings.imap_user or not settings.imap_password:
-            raise RuntimeError("IMAP_USER / IMAP_PASSWORD missing in .env")
+    def run(self, reset: bool = False, progress: Optional[Callable[[int, int, str], None]] = None) -> FetchResult:
+        report = progress or (lambda *_: None)
+        if not self.source.user or not self.source.password:
+            raise RuntimeError("The mailbox address or password is missing")
         result = FetchResult()
         mb = None
         try:
@@ -790,7 +825,7 @@ class MailFetcher:
                 raise RuntimeError(
                     "IMAP connection is already in LOGOUT state after connection.")
             if state != "SELECTED":
-                mb.folder.set(settings.imap_folder)
+                mb.folder.set(self.source.folder)
 
             # Get UIDVALIDITY from the SELECT response.
             # Do not issue an additional STATUS command to Zoho.
@@ -815,8 +850,8 @@ class MailFetcher:
             log.info("Search criteria: %s", criteria)
             uids = sorted(int(uid) for uid in mb.uids(criteria))
             date_range_mode = (
-                bool(settings.fetch_since_date)
-                and bool(settings.fetch_until_date)
+                bool(self.source.since)
+                and bool(self.source.until)
             )
             if not date_range_mode:
                 uids = [uid for uid in uids if uid > last_uid]
@@ -854,7 +889,7 @@ class MailFetcher:
                         )
 
                     if state != "SELECTED":
-                        mb.folder.set(settings.imap_folder)
+                        mb.folder.set(self.source.folder)
 
                     batch_last_uid = result.last_uid
 
@@ -926,9 +961,17 @@ class MailFetcher:
 						# Local import avoids a module-level circular import.
                         from app.extractor.cv_extractor import run_extraction
                         extraction_result = run_extraction(
-							provider=settings.llm_provider,
-							only_paths=newly_saved_files,
-						)
+                            provider=settings.llm_provider,
+                            only_paths=newly_saved_files,
+                            progress=extraction_progress,
+                        )
+                        result.cvs_extracted += extraction_result.extracted
+                        result.cvs_failed += extraction_result.failed
+                        result.cvs_skipped_protected += extraction_result.skipped_protected
+                        result.cvs_skipped_already_done += extraction_result.skipped_already_done
+                        result.extraction_errors.update(extraction_result.errors)
+                        if extraction_result.cancelled:
+                            result.cancelled = True
                         log.info(
 						"Batch extraction completed: found=%s, "
 						"extracted=%s, skipped=%s, failed=%s",
@@ -1004,14 +1047,15 @@ class MailFetcher:
         # DATE RANGE MODE
         # ----------------------------------------------------
 
-        if (settings.fetch_since_date and settings.fetch_until_date):
+        if (self.source.since and self.source.until):
             since = datetime.strptime(
-                settings.fetch_since_date,
+                self.source.since,
                 "%Y-%m-%d",
             ).date()
-            until = datetime.strptime(settings.fetch_until_date, "%Y-%m-%d",).date()
+            until = datetime.strptime(self.source.until, "%Y-%m-%d",).date()
             log.info("Downloading emails from %s to %s",since,until,)
-            return AND(date_gte=since, date_lt=until,)
+            # IMAP's "before" excludes that day, so go one day further to include the "to" date.
+            return AND(date_gte=since, date_lt=until + timedelta(days=1),)
 
         # ----------------------------------------------------
         # NORMAL INCREMENTAL MODE
@@ -1024,8 +1068,8 @@ class MailFetcher:
         # FIRST RUN WITH ONLY START DATE
         # ----------------------------------------------------
 
-        if settings.fetch_since_date:
-            since = datetime.strptime(settings.fetch_since_date, "%Y-%m-%d",).date()
+        if self.source.since:
+            since = datetime.strptime(self.source.since, "%Y-%m-%d",).date()
             return AND(date_gte=since,)
 
         # ----------------------------------------------------
@@ -1070,7 +1114,7 @@ class MailFetcher:
 
         email_date = msg.date or datetime.now()
         month_folder = email_date.strftime("%B-%Y")
-        email_account = _safe_folder_name(settings.imap_user)
+        email_account = _safe_folder_name(self.source.user)
         month_path = settings.cv_folder / email_account / month_folder
         month_path.mkdir(parents=True, exist_ok=True)
 
@@ -1179,6 +1223,14 @@ class MailFetcher:
         # Save manifest first.
         # ----------------------------------------------------
         self.manifest.save()
+        if self.source.date_range:
+            # Going back over older mail must not move the "new mail since last fetch" marker.
+            entry = dict(self.state.get(self.key, {}))
+            entry["last_range_run"] = datetime.now().isoformat(timespec="seconds")
+            entry["last_range"] = f"{self.source.since} to {self.source.until}"
+            self.state.set(self.key, entry)
+            self.state.save()
+            return
         self.state.set(
             self.key,
             {
@@ -1194,7 +1246,8 @@ def fetch_cvs(
     reset: bool = False,
 ) -> FetchResult:
     """
-    Convenience function used by main.py / FastAPI.
+    Convenience function used by main.py / FastAPI. progress(done, total, current) counts mails.
+    Without a source it reads the mailbox in .env (the command line).
     """
     return MailFetcher().run(reset=reset)
 
