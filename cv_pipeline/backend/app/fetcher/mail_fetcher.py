@@ -1251,6 +1251,8 @@ def fetch_cvs(
     """
     return MailFetcher().run(reset=reset)
 
+def mailbox_state_key(user: str, host: str, folder: str) -> str:
+    return f"{user}|{host}|{folder}"
 
 def list_cv_files(folder: Path) -> list[Path]:
     return sorted(
