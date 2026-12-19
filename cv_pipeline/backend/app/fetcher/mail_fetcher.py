@@ -10,7 +10,10 @@ from app.llm.client import get_llm
 import shutil
 import subprocess
 import tempfile
-import re
+import imaplib
+import socket
+import time
+from typing import Callable, Optional
 from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -32,8 +35,8 @@ log = get_logger("fetcher")
 # ============================================================
 
 BATCH_SIZE = 50
-MAX_IMAP_RETRIES = 5
-IMAP_RETRY_DELAY = 10
+MAX_IMAP_RETRIES = 2
+RETRY_DELAYS = (30, 60)  # seconds
 
 # Ignore very small images because they are usually
 # email signatures, logos, banners, etc.
@@ -569,6 +572,26 @@ def _merge_pdf_files(pdf_paths: list[Path], output_path: Path) -> None:
         log.warning("PDF compression skipped for %s: %s", output_path, exc)
 
 
+def _close_broken_mailbox(mb):
+    """Close a broken IMAP connection without sending LOGOUT."""
+    try:
+        client = getattr(mb, "client", None)
+        sock = getattr(client, "sock", None)
+
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    except Exception:
+        log.exception("Error while closing broken IMAP connection")
+
 def _merge_attachments_to_pdf(attachments, output_path: Path) -> None:
     """Convert each attachment to PDF and merge them in order (used by manual uploads)."""
     if not attachments:
@@ -776,22 +799,22 @@ class MailFetcher:
 
     def _connect_mailbox(self):
         """
-        Create a fresh IMAP connection to Zoho.
+        Establish a fresh IMAP connection.
+
+        Move your existing MailBox(...).login(...) code here.
+        Keep your current settings and credentials unchanged.
         """
-        log.info(
-        "Connecting to %s as %s (folder: %s)",
-        self.source.host,
-        self.source.user,
-        self.source.folder,
+        mb = MailBox(
+            settings.imap_host,
+            port=settings.imap_port,
         )
 
-        mb = MailBox(self.source.host,port=self.source.port,)
-        mb.login(self.source.user, self.source.password, initial_folder=self.source.folder,)
-        log.info("IMAP state after login: %s",getattr(mb.client,"state","UNKNOWN",),)  
+        mb.login(
+            settings.imap_user,
+            settings.imap_password,
+        )
 
-        # Explicitly select the mailbox
-        mb.folder.set(self.source.folder)
-        log.info("IMAP connection established and folder selected: %s",self.source.folder,)
+        log.info("Connected to Zoho IMAP successfully")
         return mb
 
     # ========================================================
@@ -806,185 +829,613 @@ class MailFetcher:
         except Exception as exc:
             log.warning("Could not logout IMAP connection: %s", exc,)
 
+    def _process_batch_with_retry(self, mb, batch, result):
+        """
+        Process one IMAP batch with controlled retries.
+
+        Returns:
+            mb: Current usable mailbox connection.
+            completed_uids: UIDs processed successfully.
+            success: Whether the entire batch completed.
+        """
+
+        pending_uids = set(int(uid) for uid in batch)
+        completed_uids = set()
+
+        for attempt in range(MAX_IMAP_RETRIES + 1):
+
+            if not pending_uids:
+                return mb, completed_uids, True
+
+            current_batch = sorted(pending_uids)
+
+            log.info(
+                "Processing batch: %s | attempt %d/%d | pending=%d",
+                current_batch[0],
+                attempt + 1,
+                MAX_IMAP_RETRIES + 1,
+                len(current_batch),
+            )
+
+            try:
+                for msg in mb.fetch(
+                    AND(uid=[str(uid) for uid in current_batch]),
+                    mark_seen=False,
+                    bulk=False,
+                ):
+                    uid = int(msg.uid)
+
+                    if uid not in pending_uids:
+                        continue
+
+                    try:
+                        self._process_message(msg, result)
+
+                        completed_uids.add(uid)
+                        pending_uids.remove(uid)
+                        result.mails_scanned += 1
+
+                        log.info(
+                            "Successfully processed email UID %s",
+                            uid,
+                        )
+
+                    except Exception:
+                        log.exception(
+                            "Failed processing email UID %s",
+                            uid,
+                        )
+
+                if not pending_uids:
+                    log.info("Batch completed successfully")
+                    return mb, completed_uids, True
+
+                log.warning(
+                    "Batch fetch finished but %d UID(s) remain pending: %s",
+                    len(pending_uids),
+                    sorted(pending_uids),
+                )
+
+            except (
+                imaplib.IMAP4.abort,
+                socket.timeout,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+            ) as exc:
+
+                log.exception(
+                    "IMAP connection failure during batch attempt %d: %s",
+                    attempt + 1,
+                    exc,
+                )
+
+                _close_broken_mailbox(mb)
+                mb = None
+
+                # Do not reconnect repeatedly after the final attempt.
+                if attempt >= MAX_IMAP_RETRIES:
+                    break
+
+                delay = RETRY_DELAYS[attempt]
+
+                log.warning(
+                    "Waiting %d seconds before reconnecting...",
+                    delay,
+                )
+                time.sleep(delay)
+
+                try:
+                    mb = self._connect_mailbox()
+
+                except Exception:
+                    log.exception("IMAP reconnection failed")
+                    break
+
+            except Exception:
+                log.exception(
+                    "Unexpected batch error. Stopping retries to avoid "
+                    "repeated requests to Zoho."
+                )
+                break
+
+            # Retry any individual UIDs that failed processing.
+            if pending_uids and attempt < MAX_IMAP_RETRIES:
+                delay = RETRY_DELAYS[attempt]
+
+                log.warning(
+                    "%d UID(s) will be retried after %d seconds",
+                    len(pending_uids),
+                    delay,
+                )
+                time.sleep(delay)
+
+        log.error(
+            "Batch failed. Unprocessed UIDs: %s",
+            sorted(pending_uids),
+        )
+
+        return mb, completed_uids, False
+
 
     # ========================================================
     # Public method
     # ========================================================
 
-    def run(self, reset: bool = False, progress: Optional[Callable[[int, int, str], None]] = None) -> FetchResult:
+    
+    def run(
+        self,
+        reset: bool = False,
+        progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> FetchResult:
+
         report = progress or (lambda *_: None)
+
         if not self.source.user or not self.source.password:
             raise RuntimeError("The mailbox address or password is missing")
+
         result = FetchResult()
         mb = None
+
+        # Exceptions that indicate a broken or interrupted IMAP connection.
+        connection_errors = (
+            imaplib.IMAP4.abort,
+            socket.timeout,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        )
+
+        def close_broken_connection(mailbox):
+            """Close a broken socket without sending another IMAP command."""
+            if mailbox is None:
+                return
+
+            try:
+                client = getattr(mailbox, "client", None)
+                sock = getattr(client, "sock", None)
+
+                if sock:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+            except Exception:
+                log.exception("Error closing broken IMAP connection")
+
+        def validate_connection(mailbox, expected_uidvalidity=None):
+            """Select mailbox and verify UIDVALIDITY."""
+
+            state = getattr(mailbox.client, "state", "UNKNOWN")
+
+            if state == "LOGOUT":
+                raise imaplib.IMAP4.abort("IMAP connection is closed")
+
+            # Explicitly select the folder so we receive a fresh SELECT response.
+            mailbox.folder.set(self.source.folder)
+
+            response = mailbox.client.response("UIDVALIDITY")
+
+            if (
+                not response
+                or len(response) < 2
+                or not response[1]
+                or not response[1][0]
+            ):
+                raise RuntimeError(
+                    "UIDVALIDITY missing after mailbox SELECT. "
+                    "Cannot safely continue."
+                )
+
+            current_uidvalidity = int(response[1][0])
+
+            if (
+                expected_uidvalidity is not None
+                and current_uidvalidity != expected_uidvalidity
+            ):
+                raise RuntimeError(
+                    f"UIDVALIDITY changed. Expected={expected_uidvalidity}, "
+                    f"Current={current_uidvalidity}"
+                )
+
+            return current_uidvalidity
+
+        def reconnect(expected_uidvalidity):
+            """Reconnect once for the current retry attempt."""
+
+            log.warning("Establishing a new Zoho IMAP connection")
+
+            new_mb = self._connect_mailbox()
+
+            try:
+                new_uidvalidity = validate_connection(
+                    new_mb,
+                    expected_uidvalidity,
+                )
+
+                log.info(
+                    "IMAP reconnected successfully. UIDVALIDITY=%s",
+                    new_uidvalidity,
+                )
+
+                return new_mb
+
+            except Exception:
+                close_broken_connection(new_mb)
+                raise
+
         try:
+            # ---------------------------------------------------------
+            # 1. Initial connection
+            # ---------------------------------------------------------
+
             mb = self._connect_mailbox()
+
             state = getattr(mb.client, "state", "UNKNOWN")
             log.info("IMAP state after connection: %s", state)
-            if state == "LOGOUT":
-                raise RuntimeError(
-                    "IMAP connection is already in LOGOUT state after connection.")
-            if state != "SELECTED":
-                mb.folder.set(self.source.folder)
 
-            # Get UIDVALIDITY from the SELECT response.
-            # Do not issue an additional STATUS command to Zoho.
-            response = mb.client.response("UIDVALIDITY")
-
-            if not response or len(response) < 2 or not response[1]:
-                raise RuntimeError("Could not obtain UIDVALIDITY from IMAP SELECT response.")
-            uidvalidity = int(response[1][0])
+            uidvalidity = validate_connection(mb)
             log.info("IMAP UIDVALIDITY: %s", uidvalidity)
-            saved = self.state.get(self.key,{},)
-            if reset or saved.get("uidvalidity") != uidvalidity:
+
+            # ---------------------------------------------------------
+            # 2. Load previous state
+            # ---------------------------------------------------------
+
+            saved = self.state.get(self.key, {})
+
+            if reset or (
+                saved.get("uidvalidity") is not None
+                and saved.get("uidvalidity") != uidvalidity
+            ):
+
                 if saved and not reset:
                     log.warning(
                         "UIDVALIDITY changed. Starting from UID 0."
                     )
+
                 last_uid = 0
+
             else:
                 last_uid = int(saved.get("last_uid", 0))
+
             result.last_uid = last_uid
+
             log.info("Starting from UID: %d", last_uid)
+
+            # ---------------------------------------------------------
+            # 3. Search emails
+            # ---------------------------------------------------------
+
             criteria = self._build_criteria(last_uid)
+
             log.info("Search criteria: %s", criteria)
-            uids = sorted(int(uid) for uid in mb.uids(criteria))
+
+            uids = sorted(
+                int(uid)
+                for uid in mb.uids(criteria)
+                if int(uid) > last_uid
+            )
+
             date_range_mode = (
                 bool(self.source.since)
                 and bool(self.source.until)
             )
-            if not date_range_mode:
-                uids = [uid for uid in uids if uid > last_uid]
 
-            log.info("%d mail(s) to scan", len(uids))
+            if not date_range_mode:
+                uids = [
+                    uid for uid in uids
+                    if uid > last_uid
+                ]
+
+            total_mails = len(uids)
+
+            log.info("%d mail(s) to scan", total_mails)
+
             if not uids:
                 log.info("No new matching emails found.")
+
                 self._save_state(uidvalidity, result)
+
                 return result
-            for i in range(0, len(uids), BATCH_SIZE):
+
+            # ---------------------------------------------------------
+            # 4. Process email batches
+            # ---------------------------------------------------------
+
+            for i in range(0, total_mails, BATCH_SIZE):
+
                 batch = uids[i:i + BATCH_SIZE]
+
                 batch_start = i + 1
-                batch_end = min(i + BATCH_SIZE, len(uids))
+                batch_end = min(i + BATCH_SIZE, total_mails)
+
                 log.info(
                     "Processing batch %d-%d of %d",
                     batch_start,
                     batch_end,
-                    len(uids),
+                    total_mails,
                 )
-                # Track PDFs created during this batch only.
+
                 saved_files_before = len(result.saved_files)
+
+                # Track successful UIDs individually.
+                completed_uids = set()
+
+                pending_uids = set(batch)
+
                 batch_success = False
 
-                try:
-                    if mb is None:
-                        raise RuntimeError(
-                            "IMAP connection is unavailable. Stopping fetch."
-                        )
+                # -----------------------------------------------------
+                # 5. Automatic retry
+                # -----------------------------------------------------
 
-                    state = getattr(mb.client, "state", "UNKNOWN")
+                for attempt in range(MAX_IMAP_RETRIES + 1):
 
-                    if state == "LOGOUT":
-                        raise RuntimeError(
-                            "IMAP connection is in LOGOUT state. Stopping fetch."
-                        )
+                    if not pending_uids:
+                        batch_success = True
+                        break
 
-                    if state != "SELECTED":
-                        mb.folder.set(self.source.folder)
+                    log.info(
+                        "Batch %d-%d | Attempt %d/%d | Pending emails: %d",
+                        batch_start,
+                        batch_end,
+                        attempt + 1,
+                        MAX_IMAP_RETRIES + 1,
+                        len(pending_uids),
+                    )
 
-                    batch_last_uid = result.last_uid
-
-                    for msg in mb.fetch(
-                        AND(uid=[str(uid) for uid in batch]),
-                        mark_seen=False,
-                        bulk=False,
-                    ):
-                        try:
-                            self._process_message(msg, result)
-                        except Exception as exc:
-                            log.exception(
-                                "Failed processing email UID %s: %s",
-                                msg.uid,
-                                exc,
+                    try:
+                        if mb is None:
+                            raise imaplib.IMAP4.abort(
+                                "IMAP connection is unavailable"
                             )
 
-                        result.mails_scanned += 1
-                        batch_last_uid = max(
-                            batch_last_uid,
-                            int(msg.uid),
+                        state = getattr(mb.client, "state", "UNKNOWN")
+
+                        if state == "LOGOUT":
+                            raise imaplib.IMAP4.abort(
+                                "IMAP connection is closed"
+                            )
+
+                        if state != "SELECTED":
+                            mb.folder.set(self.source.folder)
+
+                        retry_uids = sorted(pending_uids)
+
+                        log.info(
+                            "Fetching pending UIDs: %s",
+                            retry_uids,
                         )
 
-                    result.last_uid = batch_last_uid
-                    batch_success = True
+                        for msg in mb.fetch(
+                            AND(uid=[str(uid) for uid in retry_uids]),
+                            mark_seen=False,
+                            bulk=False,
+                        ):
 
-                    log.info(
-                        "Batch %d-%d completed successfully.",
-                        batch_start,
-                        batch_end,
-                    )
-                except Exception as exc:
-                    log.exception(
-                        "Batch %d-%d failed. No automatic reconnect or retry: %s",
-                        batch_start,
-                        batch_end,
-                        exc,
-                    )
+                            uid = int(msg.uid)
 
-                    # Do not continue making IMAP requests after a connection failure.
-                    self._close_mailbox(mb)
-                    mb = None
+                            if uid not in pending_uids:
+                                continue
 
-                if not batch_success:
-                    log.error(
-                        "Stopping the fetch because batch %d-%d failed.",
-                        batch_start,
-                        batch_end,
-                    )
-                    break
+                            try:
+                                self._process_message(msg, result)
 
-                # Save progress after a successfully fetched batch.
-                self._save_state(uidvalidity, result)
+                                completed_uids.add(uid)
+                                pending_uids.remove(uid)
+
+                                result.mails_scanned += 1
+
+                                log.info(
+                                    "Successfully processed email UID %s",
+                                    uid,
+                                )
+
+                            except Exception:
+                                log.exception(
+                                    "Failed processing email UID %s",
+                                    uid,
+                                )
+
+                                # Keep this UID pending for another attempt.
+                                continue
+
+                        if not pending_uids:
+                            batch_success = True
+
+                            log.info(
+                                "Batch %d-%d completed successfully.",
+                                batch_start,
+                                batch_end,
+                            )
+
+                            break
+
+                        log.warning(
+                            "%d email(s) remain pending: %s",
+                            len(pending_uids),
+                            sorted(pending_uids),
+                        )
+
+                    except connection_errors as exc:
+
+                        log.exception(
+                            "IMAP connection error in batch %d-%d, attempt %d: %s",
+                            batch_start,
+                            batch_end,
+                            attempt + 1,
+                            exc,
+                        )
+
+                        close_broken_connection(mb)
+                        mb = None
+
+                        if attempt >= MAX_IMAP_RETRIES:
+                            log.error(
+                                "Maximum retry attempts reached."
+                            )
+                            break
+
+                        delay = RETRY_DELAYS[attempt]
+
+                        log.warning(
+                            "Waiting %d seconds before reconnecting.",
+                            delay,
+                        )
+
+                        time.sleep(delay)
+
+                        try:
+                            mb = reconnect(uidvalidity)
+
+                        except Exception:
+                            log.exception(
+                                "IMAP reconnection failed. "
+                                "Stopping further retry attempts."
+                            )
+                            mb = None
+                            break
+
+                        continue
+
+                    except Exception:
+                        log.exception(
+                            "Unexpected error in batch %d-%d. "
+                            "Stopping retries to protect the Zoho mailbox.",
+                            batch_start,
+                            batch_end,
+                        )
+                        break
+
+                    # Retry failed individual emails using the current
+                    # connection, if it is still healthy.
+                    if pending_uids and attempt < MAX_IMAP_RETRIES:
+
+                        delay = RETRY_DELAYS[attempt]
+
+                        log.warning(
+                            "Retrying %d pending email(s) after %d seconds.",
+                            len(pending_uids),
+                            delay,
+                        )
+
+                        time.sleep(delay)
+
+                # -----------------------------------------------------
+                # 6. Update last UID safely
+                # -----------------------------------------------------
+
+                # Only advance through the successfully processed prefix
+                # of the batch. Never skip a failed email UID.
+                for uid in batch:
+
+                    if uid not in completed_uids:
+                        break
+
+                    result.last_uid = uid
+
+                # -----------------------------------------------------
+                # 7. Save state after batch attempts
+                # -----------------------------------------------------
+
+                self._save_state(
+                    uidvalidity,
+                    result,
+                )
 
                 log.info(
-                    "Fetch progress saved. Last UID=%d",
+                    "Fetch state saved. Last UID=%d",
                     result.last_uid,
                 )
-                # Extract and upload only PDFs created during this batch.
-                newly_saved_files = list(dict.fromkeys(result.saved_files[saved_files_before:]))
+
+                # -----------------------------------------------------
+                # 8. Extract files created during this batch
+                # -----------------------------------------------------
+
+                newly_saved_files = list(
+                    dict.fromkeys(
+                        result.saved_files[saved_files_before:]
+                    )
+                )
                 if newly_saved_files:
+
                     log.info(
-						"Starting extraction for %d PDF(s) from batch %d-%d.",
-						len(newly_saved_files),
-						batch_start,
-						batch_end,
-					)
+                        "Starting extraction for %d PDF(s) "
+                        "from batch %d-%d.",
+                        len(newly_saved_files),
+                        batch_start,
+                        batch_end,
+                    )
+
                     try:
-						# Local import avoids a module-level circular import.
+                        # Local import avoids a module-level circular import.
                         from app.extractor.cv_extractor import run_extraction
+
                         extraction_result = run_extraction(
                             provider=settings.llm_provider,
                             only_paths=newly_saved_files,
-                            progress=extraction_progress,
                         )
-                        result.cvs_extracted += extraction_result.extracted
-                        result.cvs_failed += extraction_result.failed
-                        result.cvs_skipped_protected += extraction_result.skipped_protected
-                        result.cvs_skipped_already_done += extraction_result.skipped_already_done
-                        result.extraction_errors.update(extraction_result.errors)
+
+                        result.cvs_extracted += (
+                            extraction_result.extracted
+                        )
+
+                        result.cvs_failed += (
+                            extraction_result.failed
+                        )
+
+                        result.cvs_skipped_protected += (
+                            extraction_result.skipped_protected
+                        )
+
+                        result.cvs_skipped_already_done += (
+                            extraction_result.skipped_already_done
+                        )
+
+                        result.extraction_errors.update(
+                            extraction_result.errors
+                        )
+
                         if extraction_result.cancelled:
                             result.cancelled = True
+
                         log.info(
-						"Batch extraction completed: found=%s, "
-						"extracted=%s, skipped=%s, failed=%s",
-						getattr(extraction_result, "found", "unknown"),
-						getattr(extraction_result, "extracted", "unknown"),
-						getattr(
-							extraction_result,
-							"skipped_already_done",
-							"unknown",
-						),
-						getattr(extraction_result, "failed", "unknown"),
-					)
-                        errors = getattr(extraction_result, "errors", {})
+                            "Batch extraction completed: "
+                            "found=%s, extracted=%s, skipped=%s, failed=%s",
+                            getattr(
+                                extraction_result,
+                                "found",
+                                "unknown",
+                            ),
+                            getattr(
+                                extraction_result,
+                                "extracted",
+                                "unknown",
+                            ),
+                            getattr(
+                                extraction_result,
+                                "skipped_already_done",
+                                "unknown",
+                            ),
+                            getattr(
+                                extraction_result,
+                                "failed",
+                                "unknown",
+                            ),
+                        )
+
+                        errors = getattr(
+                            extraction_result,
+                            "errors",
+                            {},
+                        )
+
                         if errors:
                             for filename, error in errors.items():
                                 log.error(
@@ -992,30 +1443,77 @@ class MailFetcher:
                                     filename,
                                     error,
                                 )
+
                     except Exception:
                         log.exception(
-								"Extraction failed for batch %d-%d. "
-								"Email fetching will continue with the next batch.",
-								batch_start,
-								batch_end,
-							)
+                            "Extraction failed for batch %d-%d. "
+                            "Email fetching will continue if the batch "
+                            "was completed.",
+                            batch_start,
+                            batch_end,
+                        )
+
                 else:
                     log.info(
-						"No new PDF files created in batch %d-%d; "
-						"skipping extraction.",
-						batch_start,
-						batch_end,
-					)
-                    
-            # Persist any manifest/state changes made during extraction.
+                        "No new PDF files created in batch %d-%d; "
+                        "skipping extraction.",
+                        batch_start,
+                        batch_end,
+                    )
+
+                # -----------------------------------------------------
+                # 9. Report progress
+                # -----------------------------------------------------
+
+                report(
+                    batch_end,
+                    total_mails,
+                    f"Processed batch {batch_start}-{batch_end}",
+                )
+
+                # -----------------------------------------------------
+                # 10. Stop if batch was not completed
+                # -----------------------------------------------------
+
+                if not batch_success:
+
+                    log.error(
+                        "Stopping fetch because batch %d-%d "
+                        "could not be completed. Pending UIDs: %s",
+                        batch_start,
+                        batch_end,
+                        sorted(pending_uids),
+                    )
+
+                    break
+
+                if result.cancelled:
+                    log.warning("Fetch cancelled.")
+                    break
+
+            # ---------------------------------------------------------
+            # 11. Persist final state
+            # ---------------------------------------------------------
+
             self._save_state(
                 uidvalidity,
                 result,
             )
+
         finally:
+
             if mb is not None:
+
                 log.info("Closing IMAP connection.")
-                self._close_mailbox(mb)
+
+                try:
+                    self._close_mailbox(mb)
+
+                except Exception:
+                    log.exception(
+                        "Could not close IMAP connection safely."
+                    )
+
         log.info(
             "Done. scanned=%d saved=%d duplicates=%d last_uid=%d",
             result.mails_scanned,
@@ -1023,6 +1521,7 @@ class MailFetcher:
             result.duplicates_skipped,
             result.last_uid,
         )
+
         return result
 
 
@@ -1224,10 +1723,21 @@ class MailFetcher:
         # ----------------------------------------------------
         self.manifest.save()
         if self.source.date_range:
-            # Going back over older mail must not move the "new mail since last fetch" marker.
             entry = dict(self.state.get(self.key, {}))
-            entry["last_range_run"] = datetime.now().isoformat(timespec="seconds")
-            entry["last_range"] = f"{self.source.since} to {self.source.until}"
+
+            entry["uidvalidity"] = uidvalidity
+            entry["last_uid"] = result.last_uid
+            entry["total_cvs_in_manifest"] = len(
+                self.manifest.get("by_hash", {})
+            )
+
+            entry["last_range_run"] = datetime.now().isoformat(
+                timespec="seconds"
+            )
+            entry["last_range"] = (
+                f"{self.source.since} to {self.source.until}"
+            )
+
             self.state.set(self.key, entry)
             self.state.save()
             return

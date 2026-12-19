@@ -123,6 +123,20 @@ def list_cv_files(folder: Path) -> list[Path]:
 PROTECTED_MESSAGE = "Password-protected PDF: it can't be opened without its password, so it was skipped."
 
 
+def _is_account_level_llm_error(error: Exception) -> bool:
+    """Identify account-level Gemini errors that should stop the batch."""
+    message = str(error).upper()
+
+    billing_indicators = (
+        "403",
+        "PERMISSION_DENIED",
+        "OUTSTANDING BALANCE",
+        "BILLING ACCOUNT",
+    )
+
+    return any(indicator in message for indicator in billing_indicators)
+
+
 class PasswordProtected(RuntimeError):
     """The PDF needs a password to open. The AI services reject such files (Gemini: 400 INVALID_ARGUMENT)."""
 
@@ -265,15 +279,21 @@ def run_extraction(
             )
 
             if settings.database_url:
-                # Postgres is the source of truth: store and match the CV before marking it done,
-                # so a database failure leaves it to be retried. The Excel is rebuilt after the run.
-                placement = _store_in_talent_db(candidate, digest, final_path, manifest_entry(manifest, digest),
-                                                method, provider_name, s3_uploaded, row["Education"])
+                # PostgreSQL remains the source of truth.
+                placement = _store_in_talent_db(
+                    candidate,
+                    digest,
+                    final_path,
+                    manifest_entry(manifest, digest),
+                    method,
+                    provider_name,
+                    s3_uploaded,
+                    row["Education"],
+                )
                 res.placements[digest] = placement
-                excel_rows.append(row)
-            else:
-                # Save candidate details and S3 status to Excel
-                res.total_rows_in_excel = upsert_rows([row])
+
+            # Collect rows and write them together after this extraction batch.
+            excel_rows.append(row)
 
             # Save extraction and S3 status in processed_files.json
             processed.set(digest, {
@@ -298,23 +318,67 @@ def run_extraction(
                 "at": datetime.now().isoformat(timespec="seconds"),
             })
             log.warning("  SKIP %s: %s", path.name, e)
-        except Exception as e:  # noqa: BLE001 - one bad CV must not stop the batch
+        
+        except Exception as e:  # noqa: BLE001
             res.failed += 1
             res.errors[path.name] = str(e)
+
             processed.set(digest, {
-                "status": "error", "file": path.name, "error": str(e)[:500],
+                "status": "error",
+                "file": path.name,
+                "error": str(e)[:500],
                 "at": datetime.now().isoformat(timespec="seconds"),
             })
+
+            if _is_account_level_llm_error(e):
+                log.critical(
+                    "STOPPING EXTRACTION: Account-level LLM error detected. "
+                    "File: %s | Error: %s",
+                    path.name,
+                    e,
+                )
+                break
+
             log.error("  FAIL %s: %s", path.name, e)
             log.debug(traceback.format_exc())
+
         finally:
             processed.save()
 
+
+    # ========================================================
+    # SAVE EXCEL ONCE AFTER EACH EXTRACTION BATCH
+    # ========================================================
+
     if excel_rows:
-        _refresh_excel(res, excel_rows)
+        if settings.database_url:
+            # Rebuild Excel from PostgreSQL.
+            _refresh_excel(res, excel_rows)
+        else:
+            # Without PostgreSQL, append/update all batch rows together.
+            try:
+                res.total_rows_in_excel = upsert_rows(excel_rows)
+                log.info(
+                    "Excel updated successfully after batch: %d candidate(s)",
+                    len(excel_rows),
+                )
+            except Exception as exc:
+                res.excel_note = f"Excel update failed: {exc}"
+                log.exception("Could not update candidate Excel.")
+
     if progress:
-        progress(len(files), len(files), "done")
-    res.total_rows_in_excel = len(load_candidates())
+        if res.failed and any(
+            _is_account_level_llm_error(
+                Exception(error)
+            )
+            for error in res.errors.values()
+        ):
+            progress(i, len(files), "stopped: LLM billing/permission error")
+        else:
+            progress(len(files), len(files), "done")
+
+    if not res.total_rows_in_excel:
+        res.total_rows_in_excel = len(load_candidates())
     log.info("Extraction done: %s", {k: v for k, v in res.as_dict().items() if k != "errors"})
     return res
 
@@ -380,3 +444,4 @@ def _update_manifest_path(manifest_state: JsonState, digest: str, final_path: Pa
     if entry.get("file") != relative_path:
         entry["file"] = relative_path
         manifest_state.save()
+
